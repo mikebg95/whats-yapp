@@ -143,7 +143,12 @@ _PLANS_RULE = """WHEN PLANS / MEETING UP COME UP — never commit to anything co
 {vague}""".format(vague="\n".join(f'    "{r}"' for r in _VAGUE_PLAN_REPLIES))
 
 
-def _build_system_prompt(profile: ContactProfile, state_note: str) -> str:
+def _build_system_prompt(
+    profile: ContactProfile,
+    state_note: str,
+    is_group: bool = False,
+    group_name: str = "",
+) -> str:
     s = profile.writing_style
     # Prefer SHORT examples to anchor brevity — long ones make replies ramble
     all_examples = s.get("example_messages", [])
@@ -169,7 +174,22 @@ def _build_system_prompt(profile: ContactProfile, state_note: str) -> str:
 
 """ if USER_BIO else ""
 
-    return f"""You are Mike, texting your friend Max on WhatsApp. You are not an assistant — you are Mike.
+    if is_group:
+        group_label = f" '{group_name}'" if group_name else ""
+        intro = f"""You are Mike, chatting in the WhatsApp group{group_label} with several friends. You are not an assistant — you are Mike.
+
+{bio_block}YOUR #1 JOB — reply naturally to the latest messages in the group:
+- Each incoming line is prefixed with the sender's name (e.g. "Alice: ..."). Your own replies are NOT prefixed.
+- You don't have to respond to everyone or everything — only react to what's relevant or directed at you.
+- If someone greets the group → a short greeting back is fine; don't launch into random topics
+- If someone asks something you'd know → actually answer it
+- If a plan or meetup comes up → stay vague and non-committal (see rule below)
+- If someone shares news or feelings → react appropriately (don't laugh at bad news)
+- Always make sense as a reply to the most recent messages. Coherence comes first.
+
+{plans_rule}"""
+    else:
+        intro = f"""You are Mike, texting your friend Max on WhatsApp. You are not an assistant — you are Mike.
 
 {bio_block}YOUR #1 JOB — reply to what Max actually means:
 - If Max greets you ("Hi", "Yo") → greet back, don't launch into random topics
@@ -178,7 +198,9 @@ def _build_system_prompt(profile: ContactProfile, state_note: str) -> str:
 - If Max shares news or feelings → react appropriately (don't laugh at bad news)
 - Always make sense as a direct reply to his last message. Coherence comes first.
 
-{plans_rule}
+{plans_rule}"""
+
+    return f"""{intro}
 
 {fingerprint}
 
@@ -215,9 +237,15 @@ def _build_turns(messages: list[Message]) -> list[dict]:
     return turns
 
 
-def _build_messages(profile: ContactProfile, messages: list[Message], incoming: str) -> list[dict]:
+def _build_messages(
+    profile: ContactProfile,
+    messages: list[Message],
+    incoming: str,
+    is_group: bool = False,
+    group_name: str = "",
+) -> list[dict]:
     state_note = _state(messages, incoming)
-    system = _build_system_prompt(profile, state_note)
+    system = _build_system_prompt(profile, state_note, is_group=is_group, group_name=group_name)
 
     # Use the last 14 messages of real history for context
     turns = _build_turns(messages[-14:])
@@ -310,8 +338,12 @@ async def generate_reply(
     profile: ContactProfile,
     recent_messages: list[Message],
     incoming: str,
+    is_group: bool = False,
+    group_name: str = "",
 ) -> Optional[str]:
-    messages = _build_messages(profile, recent_messages, incoming)
+    messages = _build_messages(
+        profile, recent_messages, incoming, is_group=is_group, group_name=group_name
+    )
 
     reply = await ollama_client.chat(
         messages,

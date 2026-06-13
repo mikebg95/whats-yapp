@@ -19,12 +19,12 @@ async def run_scheduler():
             for item in pending:
                 try:
                     async with models.get_db() as db:
-                        contact = await _get_contact(db, item.contact_id)
+                        contact = await models.get_contact(db, item.contact_id)
                         if not contact or not contact.is_active:
                             await models.mark_reply_sent(db, item.id)
                             continue
 
-                    chat_id = whatsapp.phone_to_chat_id(contact.phone_number)
+                    chat_id = whatsapp.contact_chat_id(contact.phone_number, contact.is_group)
 
                     # A reply may contain multiple lines — each line is sent as a
                     # SEPARATE WhatsApp message, with its own typing indicator, like
@@ -70,11 +70,3 @@ async def run_scheduler():
             logger.error("Scheduler error: %s", exc)
 
         await asyncio.sleep(3)
-
-
-async def _get_contact(db, contact_id):
-    async with db.execute("SELECT * FROM contacts WHERE id=?", (contact_id,)) as cur:
-        row = await cur.fetchone()
-    if not row:
-        return None
-    return models.Contact(**dict(row))

@@ -16,6 +16,7 @@ class Contact:
     is_active: bool
     enrolled_at: str
     last_message_at: Optional[str]
+    is_group: bool = False
 
 
 @dataclass
@@ -66,7 +67,8 @@ async def init_db():
                 display_name TEXT NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 0,
                 enrolled_at TEXT NOT NULL,
-                last_message_at TEXT
+                last_message_at TEXT,
+                is_group INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS contact_profiles (
@@ -102,6 +104,17 @@ async def init_db():
             CREATE INDEX IF NOT EXISTS idx_reply_queue_status_time
                 ON reply_queue(status, send_after);
         """)
+
+        # ── Migrations for pre-existing databases ─────────────────────────────
+        # `CREATE TABLE IF NOT EXISTS` won't add new columns to an existing table,
+        # so backfill any columns added after the initial schema.
+        async with db.execute("PRAGMA table_info(contacts)") as cur:
+            cols = {r["name"] for r in await cur.fetchall()}
+        if "is_group" not in cols:
+            await db.execute(
+                "ALTER TABLE contacts ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0"
+            )
+
         await db.commit()
 
 
@@ -112,14 +125,16 @@ def _normalize_phone(phone: str) -> str:
     return phone.strip().lstrip("+")
 
 
-async def upsert_contact(db: aiosqlite.Connection, phone: str, name: str) -> int:
+async def upsert_contact(
+    db: aiosqlite.Connection, phone: str, name: str, is_group: bool = False
+) -> int:
     now = datetime.utcnow().isoformat()
     phone = _normalize_phone(phone)
     await db.execute(
-        """INSERT INTO contacts (phone_number, display_name, is_active, enrolled_at)
-           VALUES (?, ?, 0, ?)
+        """INSERT INTO contacts (phone_number, display_name, is_active, enrolled_at, is_group)
+           VALUES (?, ?, 0, ?, ?)
            ON CONFLICT(phone_number) DO UPDATE SET display_name=excluded.display_name""",
-        (phone, name, now),
+        (phone, name, now, int(is_group)),
     )
     await db.commit()
     async with db.execute("SELECT id FROM contacts WHERE phone_number=?", (phone,)) as cur:
@@ -141,6 +156,12 @@ async def get_contact_by_phone(db: aiosqlite.Connection, phone: str) -> Optional
     if not row:
         return None
     return Contact(**dict(row))
+
+
+async def get_contact(db: aiosqlite.Connection, contact_id: int) -> Optional[Contact]:
+    async with db.execute("SELECT * FROM contacts WHERE id=?", (contact_id,)) as cur:
+        row = await cur.fetchone()
+    return Contact(**dict(row)) if row else None
 
 
 async def get_all_contacts(db: aiosqlite.Connection) -> list[Contact]:
@@ -305,6 +326,34 @@ async def cancel_pending_replies(db: aiosqlite.Connection, contact_id: int):
         (contact_id,),
     )
     await db.commit()
+
+
+async def get_reply(db: aiosqlite.Connection, reply_id: int) -> Optional[ReplyQueueItem]:
+    async with db.execute("SELECT * FROM reply_queue WHERE id=?", (reply_id,)) as cur:
+        row = await cur.fetchone()
+    return ReplyQueueItem(**dict(row)) if row else None
+
+
+async def update_reply_content(db: aiosqlite.Connection, reply_id: int, content: str) -> bool:
+    """Edit a queued reply's text. Only affects rows still pending. Returns True if updated."""
+    async with db.execute(
+        "UPDATE reply_queue SET content=? WHERE id=? AND status='pending'",
+        (content, reply_id),
+    ) as cur:
+        changed = cur.rowcount
+    await db.commit()
+    return changed > 0
+
+
+async def cancel_reply(db: aiosqlite.Connection, reply_id: int) -> bool:
+    """Cancel a single queued reply. Only affects rows still pending. Returns True if cancelled."""
+    async with db.execute(
+        "UPDATE reply_queue SET status='cancelled' WHERE id=? AND status='pending'",
+        (reply_id,),
+    ) as cur:
+        changed = cur.rowcount
+    await db.commit()
+    return changed > 0
 
 
 async def get_recent_activity(db: aiosqlite.Connection, limit: int = 50) -> list[dict]:

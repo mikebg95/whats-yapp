@@ -22,6 +22,25 @@
   </form>
 </div>
 
+<!-- Enroll a group -->
+<div class="card">
+  <h2>Enroll a Group</h2>
+  <form method="post" action="/api/contacts/enroll" style="display:block" onsubmit="return prepGroupEnroll()">
+    <input type="hidden" name="is_group" value="true">
+    <input type="hidden" name="name" id="group-name">
+    <div class="form-row">
+      <label for="group-select">WhatsApp group</label>
+      <select id="group-select" name="phone" required>
+        <option value="">Loading groups…</option>
+      </select>
+    </div>
+    <button type="submit" class="btn btn-primary">Enroll &amp; analyse</button>
+    <span style="font-size:.8rem;color:#6b7280;margin-left:12px">
+      The agent will reply in this group on your behalf. Analysis runs in the background.
+    </span>
+  </form>
+</div>
+
 <!-- Managed contacts -->
 <div class="card">
   <h2>Managed Contacts</h2>
@@ -40,7 +59,10 @@
     <tbody>
       {% for c in contacts %}
       <tr>
-        <td><strong>{{ c.display_name }}</strong></td>
+        <td>
+          <strong>{{ c.display_name }}</strong>
+          {% if c.is_group %}<span class="badge badge-analyzing" style="margin-left:6px">Group</span>{% endif %}
+        </td>
         <td style="color:#6b7280;font-size:.85rem">{{ c.phone_number }}</td>
         <td>
           {% if c.is_active %}
@@ -84,13 +106,20 @@
   <h2>Queued Replies <span style="font-size:.8rem;color:#6b7280;font-weight:400">(scheduled, not sent yet)</span></h2>
   {% if pending %}
   <table>
-    <thead><tr><th>To</th><th>Message</th><th>Sends at (UTC)</th></tr></thead>
+    <thead><tr><th>To</th><th>Message</th><th>Sends at (UTC)</th><th>Actions</th></tr></thead>
     <tbody>
       {% for r in pending %}
       <tr>
         <td class="activity-contact">{{ r.display_name }}</td>
         <td class="activity-msg">{{ r.content }}</td>
         <td class="activity-time">{{ r.send_after[:16] }}</td>
+        <td style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-ghost" data-content="{{ r.content }}"
+                  onclick="editReply({{ r.id }}, this)">Edit</button>
+          <form method="post" action="/api/replies/{{ r.id }}/cancel">
+            <button class="btn btn-danger">Cancel</button>
+          </form>
+        </td>
       </tr>
       {% endfor %}
     </tbody>
@@ -134,7 +163,59 @@
   </div>
 </div>
 
+<!-- Edit queued reply modal -->
+<div id="edit-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:100;align-items:center;justify-content:center">
+  <div style="background:#fff;border-radius:10px;padding:28px;max-width:480px;width:90%">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+      <h2 style="font-size:1rem">Edit queued reply</h2>
+      <button class="btn btn-ghost" type="button" onclick="closeEdit()">Close</button>
+    </div>
+    <form method="post" id="edit-form" action="" style="display:block">
+      <div class="form-row">
+        <textarea name="content" id="edit-content" rows="4"
+                  style="width:100%;padding:8px 10px;border:1px solid #d1d5db;border-radius:6px;font-size:.9rem;font-family:inherit"></textarea>
+      </div>
+      <p style="font-size:.75rem;color:#9ca3af;margin-bottom:12px">
+        One message per line — each line is sent as a separate WhatsApp message.
+      </p>
+      <button type="submit" class="btn btn-primary">Save</button>
+    </form>
+  </div>
+</div>
+
 <script>
+// Populate the group enrollment dropdown from WAHA
+const groupSelect = document.getElementById('group-select');
+fetch('/api/groups')
+  .then(r => r.json())
+  .then(groups => {
+    if (!groups || !groups.length) {
+      groupSelect.innerHTML = '<option value="">No groups found</option>';
+      return;
+    }
+    groupSelect.innerHTML = '<option value="">Select a group…</option>' +
+      groups.map(g => {
+        const name = (g.name || g.id);
+        return '<option value="' + g.id + '" data-name="' +
+               name.replace(/"/g, '&quot;') + '">' + name + '</option>';
+      }).join('');
+  })
+  .catch(() => { groupSelect.innerHTML = '<option value="">Failed to load groups</option>'; });
+
+function prepGroupEnroll() {
+  const opt = groupSelect.options[groupSelect.selectedIndex];
+  if (!opt || !opt.value) { alert('Pick a group first'); return false; }
+  document.getElementById('group-name').value = opt.dataset.name || opt.textContent;
+  return true;
+}
+
+function editReply(id, btn) {
+  document.getElementById('edit-form').action = '/api/replies/' + id + '/edit';
+  document.getElementById('edit-content').value = btn.dataset.content || '';
+  document.getElementById('edit-modal').style.display = 'flex';
+}
+function closeEdit() { document.getElementById('edit-modal').style.display = 'none'; }
+
 // Load momentum for each contact
 document.querySelectorAll('[id^="mfill-"]').forEach(el => {
   const id = el.id.replace('mfill-', '');

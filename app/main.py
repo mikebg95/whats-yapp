@@ -14,10 +14,11 @@ from fastapi.templating import Jinja2Templates
 from app import models, whatsapp, reply_engine, persona
 from app.models import (
     get_db, init_db,
-    get_contact_by_phone, upsert_contact, set_contact_active,
+    get_contact_by_phone, get_contact, upsert_contact, set_contact_active,
     get_all_contacts, get_recent_messages, get_profile,
     save_message, enqueue_reply, get_recent_activity,
     get_weekly_message_counts, cancel_pending_replies,
+    update_reply_content, cancel_reply,
 )
 from app.timing import calculate_send_time, conversation_momentum, should_initiate
 from app.scheduler import run_scheduler
@@ -61,21 +62,35 @@ async def webhook(request: Request):
     if from_me or not body or not from_id:
         return {"ok": True}
 
+    # Group messages: `from` is the group JID (@g.us). The chat key is the bare
+    # group id; the actual sender lives in `participant` / _data.Info.
+    is_group_msg = from_id.endswith("@g.us")
+    if is_group_msg:
+        chat_key = whatsapp.chat_id_to_phone(from_id)
     # gows engine uses LID (@lid) instead of phone number (@c.us).
     # Real phone is in _data.Info.SenderAlt as "31612345678@s.whatsapp.net"
-    if from_id.endswith("@lid"):
+    elif from_id.endswith("@lid"):
         sender_alt = payload.get("_data", {}).get("Info", {}).get("SenderAlt", "")
-        phone = sender_alt.split("@")[0] if sender_alt else whatsapp.chat_id_to_phone(from_id)
+        chat_key = sender_alt.split("@")[0] if sender_alt else whatsapp.chat_id_to_phone(from_id)
     else:
-        phone = whatsapp.chat_id_to_phone(from_id)
+        chat_key = whatsapp.chat_id_to_phone(from_id)
 
     async with get_db() as db:
-        contact = await get_contact_by_phone(db, phone)
+        contact = await get_contact_by_phone(db, chat_key)
         if not contact or not contact.is_active:
             return {"ok": True}
 
+        # For group messages, prefix the incoming text with the sender's name so
+        # replies stay coherent about who said what. Outgoing text stays clean,
+        # and persona style measurement only looks at outgoing, so this is safe.
+        content = body
+        if is_group_msg:
+            sender = _group_sender_name(payload)
+            if sender:
+                content = f"{sender}: {body}"
+
         # Persist incoming message
-        await save_message(db, contact.id, "incoming", body)
+        await save_message(db, contact.id, "incoming", content)
         await models.touch_contact(db, contact.id)
 
         profile = await get_profile(db, contact.id)
@@ -106,6 +121,16 @@ _pending_handlers: dict[int, "asyncio.Task"] = {}
 DEBOUNCE_SECONDS = 8
 
 
+def _group_sender_name(payload: dict) -> str:
+    """Best-effort display name for the sender of a group message."""
+    info = payload.get("_data", {}).get("Info", {})
+    name = info.get("PushName") or payload.get("notifyName") or ""
+    if name:
+        return name.strip()
+    participant = payload.get("participant") or info.get("Sender") or info.get("SenderAlt") or ""
+    return participant.split("@")[0] if participant else ""
+
+
 def _split_trailing_incoming(recent: list) -> tuple[list, str]:
     """Split history from the trailing run of incoming messages.
     Returns (history_without_trailing_incoming, joined_incoming_text)."""
@@ -127,16 +152,21 @@ async def _handle_reply_debounced(contact_id: int):
         await asyncio.sleep(DEBOUNCE_SECONDS)
 
         async with get_db() as db:
+            contact = await get_contact(db, contact_id)
             profile = await get_profile(db, contact_id)
             recent = await get_recent_messages(db, contact_id, limit=40)
-        if not profile or not recent:
+        if not contact or not profile or not recent:
             return
 
         history, incoming = _split_trailing_incoming(recent)
         if not incoming:
             return
 
-        reply = await reply_engine.generate_reply(profile, history, incoming)
+        reply = await reply_engine.generate_reply(
+            profile, history, incoming,
+            is_group=contact.is_group,
+            group_name=contact.display_name if contact.is_group else "",
+        )
         if not reply:
             return
 
@@ -245,20 +275,41 @@ async def api_list_chats():
         raise HTTPException(502, detail=str(exc))
 
 
+@app.get("/api/groups")
+async def api_list_groups():
+    """Fetch live group chats from WAHA for the group-enrollment UI."""
+    try:
+        chats = await whatsapp.list_chats()
+        groups = []
+        for c in chats:
+            chat_id = c.get("id", "")
+            if not chat_id.endswith("@g.us"):
+                continue
+            groups.append({
+                "id": whatsapp.chat_id_to_phone(chat_id),  # bare group id (stored as phone_number)
+                "name": c.get("name") or c.get("subject") or chat_id,
+            })
+        return groups
+    except Exception as exc:
+        raise HTTPException(502, detail=str(exc))
+
+
 @app.post("/api/contacts/enroll")
-async def enroll_contact(phone: str = Form(...), name: str = Form(...)):
-    """Enroll a contact: import history, run persona analysis, activate agent."""
+async def enroll_contact(
+    phone: str = Form(...), name: str = Form(...), is_group: bool = Form(False)
+):
+    """Enroll a contact or group: import history, run persona analysis, activate agent."""
     async with get_db() as db:
-        contact_id = await upsert_contact(db, phone, name)
+        contact_id = await upsert_contact(db, phone, name, is_group=is_group)
 
     # Run history import + analysis in background (can take a while)
-    asyncio.create_task(_enroll_background(contact_id, phone, name))
+    asyncio.create_task(_enroll_background(contact_id, phone, name, is_group))
     return RedirectResponse(url="/", status_code=303)
 
 
-async def _enroll_background(contact_id: int, phone: str, name: str):
+async def _enroll_background(contact_id: int, phone: str, name: str, is_group: bool = False):
     try:
-        chat_id = whatsapp.phone_to_chat_id(phone)
+        chat_id = whatsapp.contact_chat_id(phone, is_group)
 
         # Fetch up to 500 historical messages from WAHA
         raw_msgs = await whatsapp.get_chat_messages(chat_id, limit=500)
@@ -338,3 +389,21 @@ async def get_momentum(contact_id: int):
         counts = await get_weekly_message_counts(db, contact_id, weeks=4)
     score = conversation_momentum(counts)
     return {"momentum": round(score, 2), "weekly_counts": counts}
+
+
+# ── Queued reply API ───────────────────────────────────────────────────────────
+
+@app.post("/api/replies/{reply_id}/edit")
+async def edit_reply(reply_id: int, content: str = Form(...)):
+    """Edit the text of a queued reply (only works while it is still pending)."""
+    async with get_db() as db:
+        await update_reply_content(db, reply_id, content.strip())
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/api/replies/{reply_id}/cancel")
+async def cancel_reply_route(reply_id: int):
+    """Cancel a queued reply before it sends (only works while it is still pending)."""
+    async with get_db() as db:
+        await cancel_reply(db, reply_id)
+    return RedirectResponse(url="/", status_code=303)

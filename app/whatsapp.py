@@ -88,5 +88,17 @@ def phone_to_chat_id(phone: str) -> str:
     return f"{digits}@c.us"
 
 
+def contact_chat_id(phone_number: str, is_group: bool) -> str:
+    """Build the WAHA chat ID for a managed chat.
+
+    Groups use the `@g.us` suffix (phone_number holds the bare group id);
+    individuals use the normal `@c.us` phone format.
+    """
+    if is_group:
+        digits = "".join(c for c in phone_number if c.isdigit())
+        return f"{digits}@g.us"
+    return phone_to_chat_id(phone_number)
+
+
 def chat_id_to_phone(chat_id: str) -> str:
     return chat_id.split("@")[0]
