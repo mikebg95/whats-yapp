@@ -1,0 +1,14 @@
+services:
+  waha:
+    image: devlikeapro/waha:gows-arm
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./waha-sessions:/app/.sessions
+    env_file:
+      - .env
+    environment:
+      WHATSAPP_HOOK_URL: "http://host.docker.internal:8000/webhook"
+      WHATSAPP_HOOK_EVENTS: "message"
+      WHATSAPP_DEFAULT_ENGINE: GOWS
+    restart: unless-stopped

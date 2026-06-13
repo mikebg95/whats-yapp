@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — WhatsApp Agent{% endblock %}
+
+{% block content %}
+
+<!-- Enroll a contact -->
+<div class="card">
+  <h2>Enroll a Contact</h2>
+  <form method="post" action="/api/contacts/enroll" style="display:block">
+    <div class="form-row">
+      <label for="phone">Phone number (with country code, digits only)</label>
+      <input type="tel" id="phone" name="phone" placeholder="31612345678" required>
+    </div>
+    <div class="form-row">
+      <label for="name">Display name</label>
+      <input type="text" id="name" name="name" placeholder="John" required>
+    </div>
+    <button type="submit" class="btn btn-primary">Enroll &amp; analyse</button>
+    <span style="font-size:.8rem;color:#6b7280;margin-left:12px">
+      History import + persona analysis runs in the background (may take a few minutes).
+    </span>
+  </form>
+</div>
+
+<!-- Managed contacts -->
+<div class="card">
+  <h2>Managed Contacts</h2>
+  {% if contacts %}
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Phone</th>
+        <th>Status</th>
+        <th>Last message</th>
+        <th>Momentum</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in contacts %}
+      <tr>
+        <td><strong>{{ c.display_name }}</strong></td>
+        <td style="color:#6b7280;font-size:.85rem">{{ c.phone_number }}</td>
+        <td>
+          {% if c.is_active %}
+            <span class="badge badge-active">Active</span>
+          {% else %}
+            <span class="badge badge-inactive">Paused</span>
+          {% endif %}
+        </td>
+        <td class="activity-time">{{ c.last_message_at[:16] if c.last_message_at else "—" }}</td>
+        <td>
+          <div class="momentum-bar" title="Conversation momentum">
+            <div class="momentum-fill" id="mfill-{{ c.id }}" style="width:0%"></div>
+          </div>
+        </td>
+        <td style="display:flex;gap:8px;flex-wrap:wrap">
+          {% if c.is_active %}
+          <form method="post" action="/api/contacts/{{ c.id }}/deactivate">
+            <button class="btn btn-danger">Pause</button>
+          </form>
+          {% else %}
+          <form method="post" action="/api/contacts/{{ c.id }}/activate">
+            <button class="btn btn-primary">Activate</button>
+          </form>
+          {% endif %}
+          <button class="btn btn-ghost" onclick="showProfile({{ c.id }}, '{{ c.display_name }}')">Profile</button>
+          <form method="post" action="/api/contacts/{{ c.id }}/reanalyze">
+            <button class="btn btn-ghost">Re-analyse</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:#6b7280;font-size:.9rem">No contacts enrolled yet. Use the form above to add one.</p>
+  {% endif %}
+</div>
+
+<!-- Pending replies -->
+<div class="card">
+  <h2>Queued Replies <span style="font-size:.8rem;color:#6b7280;font-weight:400">(scheduled, not sent yet)</span></h2>
+  {% if pending %}
+  <table>
+    <thead><tr><th>To</th><th>Message</th><th>Sends at (UTC)</th></tr></thead>
+    <tbody>
+      {% for r in pending %}
+      <tr>
+        <td class="activity-contact">{{ r.display_name }}</td>
+        <td class="activity-msg">{{ r.content }}</td>
+        <td class="activity-time">{{ r.send_after[:16] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:#6b7280;font-size:.9rem">No replies queued right now.</p>
+  {% endif %}
+</div>
+
+<!-- Recent AI activity -->
+<div class="card">
+  <h2>Recent AI-sent Messages</h2>
+  {% if activity %}
+  <table>
+    <thead>
+      <tr><th>To</th><th>Message</th><th>Sent at</th></tr>
+    </thead>
+    <tbody>
+      {% for msg in activity %}
+      <tr>
+        <td class="activity-contact">{{ msg.display_name }}</td>
+        <td class="activity-msg">{{ msg.content }}</td>
+        <td class="activity-time">{{ msg.timestamp[:16] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:#6b7280;font-size:.9rem">No AI messages sent yet.</p>
+  {% endif %}
+</div>
+
+<!-- Profile modal -->
+<div id="profile-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:100;align-items:center;justify-content:center">
+  <div style="background:#fff;border-radius:10px;padding:28px;max-width:540px;width:90%;max-height:80vh;overflow-y:auto">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+      <h2 id="modal-title" style="font-size:1rem"></h2>
+      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    </div>
+    <pre id="modal-body" style="font-size:.8rem;white-space:pre-wrap;color:#374151;background:#f9fafb;padding:12px;border-radius:6px"></pre>
+  </div>
+</div>
+
+<script>
+// Load momentum for each contact
+document.querySelectorAll('[id^="mfill-"]').forEach(el => {
+  const id = el.id.replace('mfill-', '');
+  fetch('/api/contacts/' + id + '/momentum')
+    .then(r => r.json())
+    .then(d => { el.style.width = Math.round(d.momentum * 100) + '%'; })
+    .catch(() => {});
+});
+
+function showProfile(id, name) {
+  document.getElementById('modal-title').textContent = name + ' — Persona Profile';
+  document.getElementById('modal-body').textContent = 'Loading...';
+  document.getElementById('profile-modal').style.display = 'flex';
+  fetch('/api/contacts/' + id + '/profile')
+    .then(r => r.json())
+    .then(d => { document.getElementById('modal-body').textContent = JSON.stringify(d, null, 2); })
+    .catch(e => { document.getElementById('modal-body').textContent = 'Error: ' + e; });
+}
+
+function closeModal() {
+  document.getElementById('profile-modal').style.display = 'none';
+}
+</script>
+{% endblock %}

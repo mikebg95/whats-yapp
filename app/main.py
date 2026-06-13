@@ -1,0 +1,340 @@
+"""FastAPI application — webhook receiver, API routes, dashboard."""
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime
+
+from dotenv import load_dotenv
+load_dotenv()
+
+from fastapi import FastAPI, Request, Form, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.templating import Jinja2Templates
+
+from app import models, whatsapp, reply_engine, persona
+from app.models import (
+    get_db, init_db,
+    get_contact_by_phone, upsert_contact, set_contact_active,
+    get_all_contacts, get_recent_messages, get_profile,
+    save_message, enqueue_reply, get_recent_activity,
+    get_weekly_message_counts, cancel_pending_replies,
+)
+from app.timing import calculate_send_time, conversation_momentum, should_initiate
+from app.scheduler import run_scheduler
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+templates = Jinja2Templates(directory="app/templates")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    asyncio.create_task(run_scheduler())
+    logger.info("WhatsApp agent started")
+    yield
+
+
+app = FastAPI(title="WhatsApp Agent", lifespan=lifespan)
+
+
+# ── Webhook ──────────────────────────────────────────────────────────────────
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    try:
+        event = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False}, status_code=400)
+
+    logger.info("WEBHOOK: %s", event)
+
+    if event.get("event") != "message":
+        return {"ok": True}
+
+    payload = event.get("payload", {})
+    from_id: str = payload.get("from", "")
+    body: str = payload.get("body", "").strip()
+    from_me: bool = payload.get("fromMe", False)
+
+    if from_me or not body or not from_id:
+        return {"ok": True}
+
+    # gows engine uses LID (@lid) instead of phone number (@c.us).
+    # Real phone is in _data.Info.SenderAlt as "31612345678@s.whatsapp.net"
+    if from_id.endswith("@lid"):
+        sender_alt = payload.get("_data", {}).get("Info", {}).get("SenderAlt", "")
+        phone = sender_alt.split("@")[0] if sender_alt else whatsapp.chat_id_to_phone(from_id)
+    else:
+        phone = whatsapp.chat_id_to_phone(from_id)
+
+    async with get_db() as db:
+        contact = await get_contact_by_phone(db, phone)
+        if not contact or not contact.is_active:
+            return {"ok": True}
+
+        # Persist incoming message
+        await save_message(db, contact.id, "incoming", body)
+        await models.touch_contact(db, contact.id)
+
+        profile = await get_profile(db, contact.id)
+
+    if not profile:
+        logger.warning("No profile for contact %s — skipping reply", phone)
+        return {"ok": True}
+
+    # Debounce: a new message supersedes any in-flight reply for this contact.
+    # This batches rapid bursts ("Yo man" + "hoe gaat het") into ONE reply
+    # instead of firing a separate reply per message.
+    prev = _pending_handlers.get(contact.id)
+    if prev and not prev.done():
+        prev.cancel()
+    async with get_db() as db:
+        await cancel_pending_replies(db, contact.id)
+
+    task = asyncio.create_task(_handle_reply_debounced(contact.id))
+    _pending_handlers[contact.id] = task
+    return {"ok": True}
+
+
+# Per-contact in-flight reply tasks, used to debounce rapid message bursts
+_pending_handlers: dict[int, "asyncio.Task"] = {}
+
+# Seconds to wait after the last incoming message before replying — lets the
+# contact finish typing their burst so we answer all of it at once
+DEBOUNCE_SECONDS = 8
+
+
+def _split_trailing_incoming(recent: list) -> tuple[list, str]:
+    """Split history from the trailing run of incoming messages.
+    Returns (history_without_trailing_incoming, joined_incoming_text)."""
+    i = len(recent)
+    while i > 0 and recent[i - 1].direction == "incoming":
+        i -= 1
+    history = recent[:i]
+    incoming_msgs = recent[i:]
+    incoming = "\n".join(m.content for m in incoming_msgs if m.content).strip()
+    if not incoming and recent:
+        incoming = recent[-1].content
+    return history, incoming
+
+
+async def _handle_reply_debounced(contact_id: int):
+    try:
+        # Wait for the burst to finish. If another message arrives, this task
+        # is cancelled and a fresh one takes over.
+        await asyncio.sleep(DEBOUNCE_SECONDS)
+
+        async with get_db() as db:
+            profile = await get_profile(db, contact_id)
+            recent = await get_recent_messages(db, contact_id, limit=40)
+        if not profile or not recent:
+            return
+
+        history, incoming = _split_trailing_incoming(recent)
+        if not incoming:
+            return
+
+        reply = await reply_engine.generate_reply(profile, history, incoming)
+        if not reply:
+            return
+
+        send_at = calculate_send_time(profile)
+        async with get_db() as db:
+            await enqueue_reply(db, contact_id, reply, send_at)
+        logger.info("Queued reply for contact_id=%s at %s: %s", contact_id, send_at, reply[:60])
+    except asyncio.CancelledError:
+        # Superseded by a newer message — let the new task handle it
+        logger.info("Reply for contact_id=%s superseded by new message", contact_id)
+    except Exception as exc:
+        logger.error("Reply generation failed for contact_id=%s: %s", contact_id, exc)
+    finally:
+        if _pending_handlers.get(contact_id) is asyncio.current_task():
+            _pending_handlers.pop(contact_id, None)
+
+
+# ── Dashboard pages ──────────────────────────────────────────────────────────
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request):
+    async with get_db() as db:
+        contacts = await get_all_contacts(db)
+        activity = await get_recent_activity(db, limit=30)
+        pending = await _get_pending_with_names(db)
+    return templates.TemplateResponse(
+        "dashboard.html",
+        {"request": request, "contacts": contacts, "activity": activity, "pending": pending},
+    )
+
+
+async def _get_pending_with_names(db) -> list[dict]:
+    async with db.execute(
+        """SELECT q.id, q.content, q.send_after, c.display_name
+           FROM reply_queue q JOIN contacts c ON c.id = q.contact_id
+           WHERE q.status = 'pending' ORDER BY q.send_after"""
+    ) as cur:
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/qr-image")
+async def qr_image():
+    """Proxy the live QR code image from WAHA — always returns the current rotation."""
+    import httpx
+    from config import WAHA_BASE_URL, WAHA_SESSION, WAHA_API_KEY
+    headers = {"X-Api-Key": WAHA_API_KEY} if WAHA_API_KEY else {}
+    try:
+        async with httpx.AsyncClient(base_url=WAHA_BASE_URL, timeout=5.0, headers=headers) as c:
+            r = await c.get(f"/api/{WAHA_SESSION}/auth/qr", params={"format": "image"})
+            if r.status_code == 200:
+                return Response(content=r.content, media_type="image/png",
+                                headers={"Cache-Control": "no-store"})
+    except Exception:
+        pass
+    return Response(status_code=503)
+
+
+@app.get("/api/session-status")
+async def session_status_api():
+    status = await whatsapp.get_session_status()
+    return {"status": status.get("status", "UNKNOWN")}
+
+
+@app.get("/setup", response_class=HTMLResponse)
+async def setup_page(request: Request):
+    status = await whatsapp.get_session_status()
+    session_status = status.get("status", "UNKNOWN")
+
+    # Start session only if it doesn't exist yet — never auto-restart
+    if session_status == "NOT_FOUND":
+        try:
+            await whatsapp.start_session()
+            await asyncio.sleep(2)
+            status = await whatsapp.get_session_status()
+            session_status = status.get("status", "UNKNOWN")
+        except Exception:
+            pass
+
+    return templates.TemplateResponse(
+        "setup.html",
+        {"request": request, "status": status},
+    )
+
+
+@app.post("/api/session/restart")
+async def restart_session_api():
+    try:
+        await whatsapp.restart_session()
+    except Exception:
+        await whatsapp.start_session()
+    return {"ok": True}
+
+
+# ── Contact API ──────────────────────────────────────────────────────────────
+
+@app.get("/api/chats")
+async def api_list_chats():
+    """Fetch live chat list from WAHA for the enrollment UI."""
+    try:
+        chats = await whatsapp.list_chats()
+        # Only individual chats (not groups)
+        individual = [c for c in chats if not c.get("id", "").endswith("@g.us")]
+        return individual
+    except Exception as exc:
+        raise HTTPException(502, detail=str(exc))
+
+
+@app.post("/api/contacts/enroll")
+async def enroll_contact(phone: str = Form(...), name: str = Form(...)):
+    """Enroll a contact: import history, run persona analysis, activate agent."""
+    async with get_db() as db:
+        contact_id = await upsert_contact(db, phone, name)
+
+    # Run history import + analysis in background (can take a while)
+    asyncio.create_task(_enroll_background(contact_id, phone, name))
+    return RedirectResponse(url="/", status_code=303)
+
+
+async def _enroll_background(contact_id: int, phone: str, name: str):
+    try:
+        chat_id = whatsapp.phone_to_chat_id(phone)
+
+        # Fetch up to 500 historical messages from WAHA
+        raw_msgs = await whatsapp.get_chat_messages(chat_id, limit=500)
+
+        async with get_db() as db:
+            for m in raw_msgs:
+                direction = "outgoing" if m.get("fromMe") else "incoming"
+                content = m.get("body", "").strip()
+                if not content:
+                    continue
+                ts = datetime.utcfromtimestamp(m["timestamp"]).isoformat() if m.get("timestamp") else None
+                await save_message(db, contact_id, direction, content, timestamp=ts)
+
+            messages = await get_recent_messages(db, contact_id, limit=500)
+
+        logger.info("Analyzing persona for %s (%d messages)...", name, len(messages))
+        async with get_db() as db:
+            await persona.analyze_and_save_profile(db, contact_id, messages)
+
+        async with get_db() as db:
+            await set_contact_active(db, contact_id, True)
+
+        logger.info("Enrolled %s (id=%s) — agent is now active", name, contact_id)
+    except Exception as exc:
+        logger.error("Enrollment failed for contact_id=%s: %s", contact_id, exc)
+
+
+@app.post("/api/contacts/{contact_id}/deactivate")
+async def deactivate_contact(contact_id: int):
+    async with get_db() as db:
+        await set_contact_active(db, contact_id, False)
+        await cancel_pending_replies(db, contact_id)
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/api/contacts/{contact_id}/activate")
+async def activate_contact(contact_id: int):
+    async with get_db() as db:
+        await set_contact_active(db, contact_id, True)
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/api/contacts/{contact_id}/reanalyze")
+async def reanalyze_contact(contact_id: int):
+    """Re-run persona analysis for a contact."""
+    async with get_db() as db:
+        messages = await get_recent_messages(db, contact_id, limit=500)
+    asyncio.create_task(_reanalyze(contact_id, messages))
+    return {"ok": True, "message": "Re-analysis started"}
+
+
+async def _reanalyze(contact_id: int, messages):
+    async with get_db() as db:
+        await persona.analyze_and_save_profile(db, contact_id, messages)
+    logger.info("Re-analysis complete for contact_id=%s", contact_id)
+
+
+@app.get("/api/contacts/{contact_id}/profile")
+async def get_contact_profile(contact_id: int):
+    async with get_db() as db:
+        p = await get_profile(db, contact_id)
+    if not p:
+        raise HTTPException(404, "No profile found")
+    return {
+        "relationship_type": p.relationship_type,
+        "writing_style": p.writing_style,
+        "topics": p.topics,
+        "user_avg_response_delay_min": p.user_avg_response_delay_min,
+        "notes": p.notes,
+        "analyzed_at": p.analyzed_at,
+    }
+
+
+@app.get("/api/contacts/{contact_id}/momentum")
+async def get_momentum(contact_id: int):
+    async with get_db() as db:
+        counts = await get_weekly_message_counts(db, contact_id, weeks=4)
+    score = conversation_momentum(counts)
+    return {"momentum": round(score, 2), "weekly_counts": counts}
