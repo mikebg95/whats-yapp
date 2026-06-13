@@ -1,6 +1,7 @@
 """Background loop: drain the reply_queue and send pending messages."""
 import asyncio
 import logging
+import random
 
 from app import models, whatsapp
 from app.timing import typing_duration_ms
@@ -25,28 +26,42 @@ async def run_scheduler():
 
                     chat_id = whatsapp.phone_to_chat_id(contact.phone_number)
 
-                    # Typing indicator before sending
-                    typing_ms = typing_duration_ms(item.content)
-                    try:
-                        await whatsapp.send_typing(chat_id, typing_ms)
-                        await asyncio.sleep(typing_ms / 1000)
-                    except Exception:
-                        pass  # typing indicator is best-effort
+                    # A reply may contain multiple lines — each line is sent as a
+                    # SEPARATE WhatsApp message, with its own typing indicator, like
+                    # a real person firing off short messages in a row.
+                    parts = [p.strip() for p in item.content.splitlines() if p.strip()]
+                    if not parts:
+                        parts = [item.content]
 
-                    await whatsapp.send_text(chat_id, item.content)
+                    for idx, part in enumerate(parts):
+                        typing_ms = typing_duration_ms(part)
+                        try:
+                            await whatsapp.send_typing(chat_id, typing_ms)
+                            await asyncio.sleep(typing_ms / 1000)
+                        except Exception:
+                            pass  # typing indicator is best-effort
+
+                        await whatsapp.send_text(chat_id, part)
+
+                        async with models.get_db() as db:
+                            await models.save_message(
+                                db,
+                                contact_id=item.contact_id,
+                                direction="outgoing",
+                                content=part,
+                                is_ai_generated=True,
+                            )
+
+                        # Small natural pause between consecutive messages
+                        if idx < len(parts) - 1:
+                            await asyncio.sleep(random.uniform(0.8, 2.0))
 
                     async with models.get_db() as db:
                         await models.mark_reply_sent(db, item.id)
-                        await models.save_message(
-                            db,
-                            contact_id=item.contact_id,
-                            direction="outgoing",
-                            content=item.content,
-                            is_ai_generated=True,
-                        )
                         await models.touch_contact(db, item.contact_id)
 
-                    logger.info("Sent reply to %s: %s", contact.display_name, item.content[:60])
+                    logger.info("Sent reply (%d msg) to %s: %s",
+                                len(parts), contact.display_name, item.content[:60])
 
                 except Exception as exc:
                     logger.error("Failed to send reply id=%s: %s", item.id, exc)

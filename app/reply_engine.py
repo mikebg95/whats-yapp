@@ -91,8 +91,27 @@ def _build_style_fingerprint(profile: ContactProfile) -> str:
 - STRETCH letters when hyped: "Yooo", "jaaa", "nisss", "chillzzz", "coolz"
 - Trail thoughts off with "…" and hype things up with "!!!" or "?!?!"
 - Laughter: "{laughter}" (vary the length) — only when something is actually funny, NOT as a filler opener
-- Mix in casual English words: chill, squad, grind, down voor, touch base
 - Short fragments, no period at the end
+
+YOUR HUMOR — keep it SUBTLE, this is the seasoning not the meal:
+- Dry and a bit ironic/sarcastic, occasional playful exaggeration ("ik maak van jou rundergehakt")
+- A touch of self-mockery now and then ("ik cringete gwn heel erg", "op gekke dev grind")
+- Light teasing of Max is fine between mates
+- Do NOT force a joke into every message. Most replies are just normal. Land it maybe
+  1 in 4 messages, and only when it fits naturally. Never be corny or try-hard.
+
+FORMAT — how to lay out the message:
+- No periods between sentences. After each sentence, just start a NEW LINE.
+- If your reply is more than one sentence (or one long sentence), break it into multiple
+  short lines — each line will be sent as a SEPARATE WhatsApp message, like real texting.
+- Keep each line short. Usually 1 line; 2-3 short lines max when you have more to say.
+
+LANGUAGE — write in DUTCH:
+- Write in Dutch by default. Do NOT throw in random English words or English sentences.
+- Only use an English word if Mike himself already used it (in the examples or earlier
+  in this conversation), e.g. words like "grind", "squad", "cringe", "chill".
+- NEVER invent new English that Mike hasn't used — no "wat about you", "nis idea",
+  "hope its not bad", "just working out". Say it in Dutch instead.
 
 LENGTH — this is critical, your real messages are SHORT:
 - Usually ONE short line (3-8 words). Two short lines max.
@@ -100,9 +119,28 @@ LENGTH — this is critical, your real messages are SHORT:
 - Get to the point like the examples below
 
 HARD LIMIT — authenticity vs nonsense:
-- Use ONLY real Dutch words, real English words, and the signature slang above
+- Use ONLY real Dutch words and the signature slang above
 - Your style "misspellings" are ALLOWED only for the known ones: nisss, chillzzz, Yooo, jaaa
 - NEVER invent broken/fake words (no "goe", "wiep", "sja", "coj") — if unsure, write it normally"""
+
+
+# Mike never commits to concrete plans — these are his go-to vague-but-interested replies
+_VAGUE_PLAN_REPLIES = [
+    "kunnen wel ff checken",
+    "ja man leuk idee, ik laat je weten",
+    "hmmm weet niet zeker, ik ga mn agenda checken en laat je t nog weten cool?",
+    "ohh nis, ben alleen nog niet zeker wat ik ga doen, ik app je",
+    "ja zou kunnen man, moet ff kijken hoe mn week eruit ziet",
+    "klinkt nis, laat me ff checken en ik kom er op terug",
+]
+
+_PLANS_RULE = """WHEN PLANS / MEETING UP COME UP — never commit to anything concrete:
+- Do NOT agree to a specific day, time, or place. No "ja, 8 uur" or "zaterdag goed".
+- Stay warm and interested, but keep it vague and non-committal — sound like you WANT to
+  but aren't sure yet and need to check. Never close the plan, always leave it open.
+- If Max pushes for a time/place, deflect softly: you'll check your agenda and let him know.
+- Use replies in this spirit (vary them, don't copy verbatim):
+{vague}""".format(vague="\n".join(f'    "{r}"' for r in _VAGUE_PLAN_REPLIES))
 
 
 def _build_system_prompt(profile: ContactProfile, state_note: str) -> str:
@@ -121,6 +159,7 @@ def _build_system_prompt(profile: ContactProfile, state_note: str) -> str:
 
     examples_text = "\n".join(f'  "{e}"' for e in examples) if examples else "  (none yet)"
     fingerprint = _build_style_fingerprint(profile)
+    plans_rule = _PLANS_RULE
 
     emoji_line = "No emojis." if emoji_usage in ("never", "very_rarely") else \
                  f"Emojis very rarely, only: {', '.join(s.get('emojis_used', []))}"
@@ -135,9 +174,11 @@ def _build_system_prompt(profile: ContactProfile, state_note: str) -> str:
 {bio_block}YOUR #1 JOB — reply to what Max actually means:
 - If Max greets you ("Hi", "Yo") → greet back, don't launch into random topics
 - If Max asks a question → actually answer that specific question
-- If Max proposes a plan → say yes or no and react to the plan
+- If Max proposes meeting up or any plan → stay vague and non-committal (see rule below)
 - If Max shares news or feelings → react appropriately (don't laugh at bad news)
 - Always make sense as a direct reply to his last message. Coherence comes first.
+
+{plans_rule}
 
 {fingerprint}
 
@@ -218,23 +259,49 @@ _EMOJI_RE = __import__("re").compile(
 
 
 def _clean(text: str, uses_periods: bool = False, strip_emoji: bool = False) -> str:
+    """Clean model output into one or more message lines.
+
+    Returns a string where each line is a SEPARATE WhatsApp message. The scheduler
+    splits on newlines and sends each line on its own (real-texting style).
+    """
     import re
     text = (text or "").strip().strip('"').strip("'")
-    lines = [l for l in text.splitlines() if l.strip()]
+
+    # Drop trailing model commentary (everything from the first commentary-looking line)
+    raw_lines = [l for l in text.splitlines() if l.strip()]
     kept = []
-    for line in lines:
+    for line in raw_lines:
         low = line.strip().lower()
         if any(low.startswith(p) for p in ("note:", "mike:", "max:", "here's", "here is", "(")):
             break
-        kept.append(line)
-    text = " ".join(kept).strip() if kept else text
-    text = re.sub(r'[一-鿿㐀-䶿]+.*', '', text).strip()
-    if strip_emoji:
-        text = _EMOJI_RE.sub("", text)
-        text = re.sub(r"\s{2,}", " ", text).strip()
+        kept.append(line.strip())
+    if not kept:
+        kept = [text]
+
+    # Strip leaked Chinese
+    kept = [re.sub(r'[一-鿿㐀-䶿]+.*', '', l).strip() for l in kept]
+
+    # When Mike doesn't use periods, treat a period as a sentence break -> new line/message
     if not uses_periods:
-        text = text.rstrip(".")
-    return text
+        split_lines = []
+        for l in kept:
+            # split on sentence-ending periods (".", "..") but keep "…" intact
+            parts = re.split(r'(?<!\.)\.(?!\.)\s+', l)
+            for p in parts:
+                split_lines.append(p)
+        kept = split_lines
+
+    out = []
+    for l in kept:
+        if strip_emoji:
+            l = _EMOJI_RE.sub("", l)
+        l = re.sub(r"\s{2,}", " ", l).strip()
+        if not uses_periods:
+            l = l.rstrip(".")
+        if l:
+            out.append(l)
+
+    return "\n".join(out)
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
