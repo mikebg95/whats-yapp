@@ -11,7 +11,7 @@ from datetime import datetime
 from collections import Counter
 
 from app.models import ContactProfile, Message, save_profile
-from app import ollama_client
+from app import llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +195,7 @@ async def analyze_and_save_profile(
     example_text = "\n".join(f'"{m}"' for m in candidates)
 
     try:
-        ex_result = await ollama_client.chat_json(
+        ex_result = await llm_client.chat_json(
             [
                 {
                     "role": "system",
@@ -213,7 +213,7 @@ async def analyze_and_save_profile(
     # Step 3: LLM judges tone and relationship (qualitative only)
     short_sample = "\n".join(f'"{m}"' for m in sample[-40:])
     try:
-        tone_result = await ollama_client.chat_json(
+        tone_result = await llm_client.chat_json(
             [
                 {
                     "role": "system",

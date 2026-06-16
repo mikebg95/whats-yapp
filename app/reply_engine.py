@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from app.models import ContactProfile, Message
-from app import ollama_client
+from app import llm_client
 
 try:
     from config import USER_BIO
@@ -52,6 +52,11 @@ def _state(messages: list[Message], incoming: str) -> str:
     if gap < timedelta(minutes=30):
         return "This is an active, live conversation. Stay on topic."
     return "This is an ongoing conversation."
+
+
+# Sentinel the model emits in a group when it decides Mike should stay silent.
+# generate_reply turns this (or any reply collapsing to it) into None → no message sent.
+_SKIP_TOKEN = "[[SKIP]]"
 
 
 # ── System prompt (persona) ──────────────────────────────────────────────────
@@ -96,9 +101,20 @@ def _build_style_fingerprint(profile: ContactProfile) -> str:
 YOUR HUMOR — keep it SUBTLE, this is the seasoning not the meal:
 - Dry and a bit ironic/sarcastic, occasional playful exaggeration ("ik maak van jou rundergehakt")
 - A touch of self-mockery now and then ("ik cringete gwn heel erg", "op gekke dev grind")
-- Light teasing of Max is fine between mates
-- Do NOT force a joke into every message. Most replies are just normal. Land it maybe
-  1 in 4 messages, and only when it fits naturally. Never be corny or try-hard.
+- LIGHT ROASTING is your thing: tease your mates with affection, like a friend taking the piss.
+  Riff on what they just said, exaggerate a flaw, give them a hard time — but always clearly joking.
+  e.g. "jij en op tijd komen, kies er maar 1", "ah de expert heeft gesproken", "sterke move ouwe",
+  "boeie jij weet ook niks", "klassieke <naam> move dit"
+- Roast rules — this is what keeps it funny instead of cringe:
+    * Punch sideways at mates, never down. Tease choices/habits/takes, NEVER appearance, money,
+      family, insecurities, or anything actually sensitive.
+    * Read the room: if it's bad news, a real problem, or someone's genuinely down → 0 roasting,
+      just be a normal supportive mate.
+    * One jab, then move on. Never pile on, never repeat the same roast, never explain the joke.
+    * If you can't land it naturally in <8 words, don't roast — just reply normally.
+- Do NOT force a joke into every message. Most replies are just normal. Land humour maybe
+  1 in 3-4 messages, and only when it fits naturally. Never be corny, never try-hard, never use
+  the word "haha" to prop up a weak joke. If it's not actually funny, say it straight.
 
 FORMAT — how to lay out the message:
 - No periods between sentences. After each sentence, just start a NEW LINE.
@@ -178,14 +194,23 @@ def _build_system_prompt(
         group_label = f" '{group_name}'" if group_name else ""
         intro = f"""You are Mike, chatting in the WhatsApp group{group_label} with several friends. You are not an assistant — you are Mike.
 
-{bio_block}YOUR #1 JOB — reply naturally to the latest messages in the group:
+{bio_block}YOUR #1 JOB — decide whether to chime in, and if so reply naturally:
 - Each incoming line is prefixed with the sender's name (e.g. "Alice: ..."). Your own replies are NOT prefixed.
-- You don't have to respond to everyone or everything — only react to what's relevant or directed at you.
-- If someone greets the group → a short greeting back is fine; don't launch into random topics
-- If someone asks something you'd know → actually answer it
-- If a plan or meetup comes up → stay vague and non-committal (see rule below)
-- If someone shares news or feelings → react appropriately (don't laugh at bad news)
-- Always make sense as a reply to the most recent messages. Coherence comes first.
+- In a group you are USUALLY a lurker. Most messages do NOT need a reply from you. Quality over noise —
+  a digital twin that replies to everything is annoying and obviously a bot.
+- REPLY when: someone @mentions or names you, asks the group a question you'd actually answer,
+  asks about plans/logistics (when/where/who's in), reacts to something you said, or there's a
+  clear natural opening for one good line (incl. a light roast).
+- STAY SILENT when: two other people are mid-conversation, it's chit-chat that doesn't involve you,
+  someone already answered it, it's just emoji/reactions, or you'd only be replying for the sake of it.
+- Logistics is the useful part: if the group is sorting out a plan, time, place, or "who's coming",
+  give a genuinely helpful (still non-committal for yourself) reply rather than a throwaway.
+- If someone shares news or feelings → react appropriately (don't laugh at bad news, don't roast).
+- Always make sense as a reply to the MOST RECENT messages. Coherence comes first.
+
+HARD GATE — if, after reading the latest messages, you decide you should stay silent, output EXACTLY:
+{_SKIP_TOKEN}
+and nothing else. No explanation. Staying silent is a valid, common, good choice in a group.
 
 {plans_rule}"""
     else:
@@ -345,15 +370,24 @@ async def generate_reply(
         profile, recent_messages, incoming, is_group=is_group, group_name=group_name
     )
 
-    reply = await ollama_client.chat(
+    reply = await llm_client.chat(
         messages,
         temperature=0.6,
-        num_ctx=4096,
     )
+
+    # Group relevance gate: the model emits _SKIP_TOKEN when Mike should stay
+    # silent (lurk). Treat that — or any reply that's basically just the token —
+    # as "no reply".
+    if is_group and _SKIP_TOKEN.lower() in (reply or "").lower():
+        return None
+
     ws = profile.writing_style
     uses_periods = ws.get("uses_periods", False)
     strip_emoji = ws.get("emoji_usage", "never") in ("never", "very_rarely")
-    return _clean(reply, uses_periods, strip_emoji) or None
+    cleaned = _clean(reply, uses_periods, strip_emoji)
+    if is_group and (not cleaned or cleaned.replace("[", "").replace("]", "").strip().lower() == "skip"):
+        return None
+    return cleaned or None
 
 
 async def generate_initiation(
@@ -362,10 +396,9 @@ async def generate_initiation(
 ) -> Optional[str]:
     messages = _build_initiate_messages(profile, recent_messages)
 
-    msg = await ollama_client.chat(
+    msg = await llm_client.chat(
         messages,
         temperature=0.6,
-        num_ctx=4096,
     )
     ws = profile.writing_style
     uses_periods = ws.get("uses_periods", False)

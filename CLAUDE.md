@@ -27,16 +27,18 @@ Install deps: `pip install -r requirements.txt`. There is **no test suite, linte
 ### Required services & env
 - **WAHA** (WhatsApp HTTP API, `devlikeapro/waha:gows-arm`, GOWS engine) — runs in Docker, posts
   inbound messages to `http://host.docker.internal:8000/webhook`. Configured in `docker-compose.yml`.
-- **Ollama** — must be running locally with the model from `OLLAMA_MODEL` (default `magistral:24b`)
-  pulled. Used for persona analysis and reply generation.
+- **Azure AI Foundry** — model inference runs on a Foundry-hosted deployment (default `gpt-4.1`)
+  via the Microsoft Agent Framework `FoundryChatClient` (direct inference), wired in
+  `app/llm_client.py`. Used for persona analysis and reply generation. Auth is `az login`
+  locally (`AzureCliCredential`); set `FOUNDRY_PROJECT_ENDPOINT` to your project endpoint.
 - Config lives in `config.py`, all overridable via env / `.env` (read by both compose and the app):
-  `WAHA_BASE_URL`, `WAHA_SESSION`, `WAHA_API_KEY`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `DB_PATH`,
+  `WAHA_BASE_URL`, `WAHA_SESSION`, `WAHA_API_KEY`, `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_MODEL`, `DB_PATH`,
   `SLEEP_START_HOUR`/`SLEEP_END_HOUR` (agent won't send during these hours), and `USER_BIO`
   (facts about the owner injected into every system prompt).
 
 ## Architecture
 
-Three external dependencies (WhatsApp via WAHA, the LLM via Ollama, SQLite for state) wired
+Three external dependencies (WhatsApp via WAHA, the LLM via Azure AI Foundry, SQLite for state) wired
 together by a FastAPI app plus a background scheduler. Everything is `async`.
 
 **Inbound flow (`app/main.py` `webhook`)**: WAHA POSTs message events → resolve the sender to a
