@@ -41,6 +41,54 @@
   </form>
 </div>
 
+<!-- Inference / Hosted Agents -->
+<div class="card">
+  <h2>Inference</h2>
+  <p style="font-size:.9rem;color:#6b7280;margin-top:0">
+    Reply generation currently uses:
+    <strong>{{ ("Hosted agent: " + active_agent) if active_agent else "Local inference (FoundryChatClient)" }}</strong>
+  </p>
+  <form method="post" action="/api/agents/select" style="display:block">
+    <div class="form-row">
+      <label for="agent-select">Reply brain (your Foundry hosted agents)</label>
+      <select id="agent-select" name="agent_name" data-active="{{ active_agent }}">
+        <option value="">Local inference (fallback)</option>
+      </select>
+    </div>
+    <button type="submit" class="btn btn-primary">Use selected</button>
+    <button type="button" class="btn" onclick="loadAgents()">Find hosted agents</button>
+    <span id="agents-status" style="font-size:.8rem;color:#6b7280;margin-left:12px"></span>
+  </form>
+</div>
+
+<!-- Epic news digest (tool-calling) -->
+<div class="card">
+  <h2>Post epic news 📰</h2>
+  <p style="font-size:.9rem;color:#6b7280;margin-top:0">
+    Pulls today's top NOS headlines, the hosted agent picks the spiciest one and posts a short
+    Mike-style roast + the article link to the group. (Needs a hosted agent selected above.)
+  </p>
+  <form method="post" action="/api/news/post" style="display:block">
+    <div class="form-row">
+      <label for="news-group">Group</label>
+      <select id="news-group" name="phone" required>
+        {% set groups = contacts | selectattr("is_group") | list %}
+        {% if groups %}
+          {% for g in groups %}
+          <option value="{{ g.phone_number }}">{{ g.display_name }}</option>
+          {% endfor %}
+        {% else %}
+          <option value="">No enrolled groups</option>
+        {% endif %}
+      </select>
+    </div>
+    <button type="submit" class="btn btn-primary">Research &amp; post</button>
+    <span style="font-size:.8rem;color:#6b7280;margin-left:12px">
+      Runs in the background (web search + image generation take ~15-30s).
+    </span>
+  </form>
+</div>
+
 <!-- Managed contacts -->
 <div class="card">
   <h2>Managed Contacts</h2>
@@ -126,6 +174,44 @@
   </table>
   {% else %}
   <p style="color:#6b7280;font-size:.9rem">No replies queued right now.</p>
+  {% endif %}
+</div>
+
+<!-- Group gate — recent decisions (the confidence meter) -->
+<div class="card">
+  <h2>Group Gate — recent decisions
+    <span style="font-size:.8rem;color:#6b7280;font-weight:400">(only replies when confidence ≥ 80%)</span>
+  </h2>
+  {% if gate_decisions %}
+  <table>
+    <thead><tr><th>Group</th><th>Confidence</th><th>Decision</th><th>Reason</th><th>When (UTC)</th></tr></thead>
+    <tbody>
+      {% for d in gate_decisions %}
+      <tr>
+        <td class="activity-contact">{{ d.display_name }}</td>
+        <td>
+          <div class="momentum-bar" title="{{ (d.confidence * 100) | round }}%">
+            <div class="momentum-fill" style="width:{{ (d.confidence * 100) | round }}%"></div>
+          </div>
+          <span style="font-size:.75rem;color:#6b7280">{{ (d.confidence * 100) | round }}%</span>
+        </td>
+        <td>
+          {% if d.action == 'react' %}
+            <span class="badge badge-analyzing">Reacted</span>
+          {% elif d.action == 'reply' or d.worth %}
+            <span class="badge badge-active">Replied</span>
+          {% else %}
+            <span class="badge badge-inactive">Lurked</span>
+          {% endif %}
+        </td>
+        <td class="activity-msg">{{ d.reason }}</td>
+        <td class="activity-time">{{ d.ts[:16] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:#6b7280;font-size:.9rem">No group decisions yet — they appear here once the twin sees group messages.</p>
   {% endif %}
 </div>
 
@@ -238,5 +324,30 @@ function showProfile(id, name) {
 function closeModal() {
   document.getElementById('profile-modal').style.display = 'none';
 }
+
+// Discover hosted agents in the Foundry project and populate the picker.
+function loadAgents() {
+  const sel = document.getElementById('agent-select');
+  const status = document.getElementById('agents-status');
+  const active = sel.dataset.active || '';
+  status.textContent = 'Searching Foundry…';
+  fetch('/api/agents')
+    .then(r => r.json())
+    .then(d => {
+      const agents = d.agents || [];
+      let html = '<option value="">Local inference (fallback)</option>';
+      html += agents.map(a => {
+        const label = a.name + (a.status ? ' (' + a.status + ')' : '') +
+                      (a.version ? ' v' + a.version : '');
+        const selAttr = a.name === active ? ' selected' : '';
+        return '<option value="' + a.name + '"' + selAttr + '>' + label + '</option>';
+      }).join('');
+      sel.innerHTML = html;
+      status.textContent = agents.length ? (agents.length + ' hosted agent(s) found')
+                                         : 'No hosted agents found';
+    })
+    .catch(() => { status.textContent = 'Failed to query Foundry (check az login / endpoint)'; });
+}
+loadAgents();
 </script>
 {% endblock %}

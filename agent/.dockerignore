@@ -1,0 +1,10 @@
+# Build context is the REPO ROOT. Keep the image lean and avoid leaking local state.
+.venv/
+**/__pycache__/
+*.pyc
+data/
+.env
+.git/
+.serena/
+test_foundry.py
+TESTING.md

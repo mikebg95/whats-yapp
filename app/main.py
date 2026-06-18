@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, Form, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from app import models, whatsapp, reply_engine, persona
+from app import models, whatsapp, reply_engine, persona, brain, hosted_agents
 from app.models import (
     get_db, init_db,
     get_contact_by_phone, get_contact, upsert_contact, set_contact_active,
@@ -62,6 +62,16 @@ async def webhook(request: Request):
     if from_me or not body or not from_id:
         return {"ok": True}
 
+    # Dedupe: WAHA can deliver the same message event more than once. Ignore a
+    # message id we've already handled so it never triggers a second reply.
+    msg_id = payload.get("id", "")
+    if msg_id:
+        if msg_id in _seen_msg_ids:
+            return {"ok": True}
+        _seen_msg_ids.append(msg_id)
+        if len(_seen_msg_ids) > 1000:
+            del _seen_msg_ids[:500]
+
     # Group messages: `from` is the group JID (@g.us). The chat key is the bare
     # group id; the actual sender lives in `participant` / _data.Info.
     is_group_msg = from_id.endswith("@g.us")
@@ -83,14 +93,18 @@ async def webhook(request: Request):
         # For group messages, prefix the incoming text with the sender's name so
         # replies stay coherent about who said what. Outgoing text stays clean,
         # and persona style measurement only looks at outgoing, so this is safe.
+        # Rewrite an @mention of the owner (which arrives as his bare phone/LID number) to
+        # "@<name>" so the gate/reply LLM recognises a self-mention, not a stranger's id.
+        body = _rewrite_self_mentions(body, event.get("me", {}))
         content = body
         if is_group_msg:
             sender = _group_sender_name(payload)
             if sender:
                 content = f"{sender}: {body}"
 
-        # Persist incoming message
-        await save_message(db, contact.id, "incoming", content)
+        # Persist incoming message (keep WAHA's own message id so the agent can
+        # react to / quote this exact message later)
+        await save_message(db, contact.id, "incoming", content, wa_message_id=msg_id or None)
         await models.touch_contact(db, contact.id)
 
         profile = await get_profile(db, contact.id)
@@ -116,6 +130,9 @@ async def webhook(request: Request):
 # Per-contact in-flight reply tasks, used to debounce rapid message bursts
 _pending_handlers: dict[int, "asyncio.Task"] = {}
 
+# Recently handled WhatsApp message ids, to drop duplicate webhook deliveries
+_seen_msg_ids: list[str] = []
+
 # Seconds to wait after the last incoming message before replying — lets the
 # contact finish typing their burst so we answer all of it at once
 DEBOUNCE_SECONDS = 8
@@ -131,9 +148,33 @@ def _group_sender_name(payload: dict) -> str:
     return participant.split("@")[0] if participant else ""
 
 
-def _split_trailing_incoming(recent: list) -> tuple[list, str]:
+def _rewrite_self_mentions(text: str, me: dict) -> str:
+    """A WhatsApp @mention arrives as the mentioned user's bare id (phone or LID), e.g.
+    "@85534525411542". The owner's own ids are in the webhook `me` object
+    (`{id, lid, jid, pushName}`). Rewrite a mention of the OWNER to "@<name>" so the gate /
+    reply LLM sees a clear self-mention instead of a stranger's number. Mentions of other
+    people are left untouched (they correctly read as "not for Max")."""
+    if not text or not isinstance(me, dict):
+        return text
+    name = (me.get("pushName") or "Max").strip() or "Max"
+    seen = set()
+    for key in ("id", "lid", "jid"):
+        raw = me.get(key) or ""
+        digits = "".join(ch for ch in raw.split("@")[0].split(":")[0] if ch.isdigit())
+        if digits and digits not in seen:
+            seen.add(digits)
+            text = text.replace(f"@{digits}", f"@{name}")
+    return text
+
+
+def _split_trailing_incoming(recent: list) -> tuple[list, str, str]:
     """Split history from the trailing run of incoming messages.
-    Returns (history_without_trailing_incoming, joined_incoming_text)."""
+
+    Returns (history_without_trailing_incoming, joined_incoming_text,
+    trigger_wa_message_id). The trigger id is the LAST incoming message's WAHA
+    id — the message the twin is replying to, which the react/quote tools target.
+    A burst of incoming messages is joined into one `incoming` text, so we keep
+    the last one's id as the reaction target (it survives the flattening)."""
     i = len(recent)
     while i > 0 and recent[i - 1].direction == "incoming":
         i -= 1
@@ -142,7 +183,9 @@ def _split_trailing_incoming(recent: list) -> tuple[list, str]:
     incoming = "\n".join(m.content for m in incoming_msgs if m.content).strip()
     if not incoming and recent:
         incoming = recent[-1].content
-    return history, incoming
+    trigger = (incoming_msgs[-1].wa_message_id if incoming_msgs
+               else (recent[-1].wa_message_id if recent else None))
+    return history, incoming, (trigger or "")
 
 
 async def _handle_reply_debounced(contact_id: int):
@@ -155,17 +198,32 @@ async def _handle_reply_debounced(contact_id: int):
             contact = await get_contact(db, contact_id)
             profile = await get_profile(db, contact_id)
             recent = await get_recent_messages(db, contact_id, limit=40)
+            active_agent = await hosted_agents.get_active(db)
+            # One pinned Foundry session per chat (best-effort; "" => unpinned).
+            session_id = await hosted_agents.get_or_create_session(
+                db, contact_id, contact.phone_number, active_agent
+            ) if contact else ""
         if not contact or not profile or not recent:
             return
 
-        history, incoming = _split_trailing_incoming(recent)
+        history, incoming, target_message_id = _split_trailing_incoming(recent)
         if not incoming:
             return
 
-        reply = await reply_engine.generate_reply(
-            profile, history, incoming,
+        chat_id = whatsapp.contact_chat_id(contact.phone_number, contact.is_group)
+
+        # Route through the brain dispatcher: a selected hosted agent if any,
+        # else local FoundryChatClient inference (also the fallback on error).
+        # contact_id/chat_id/target_message_id let the local tool loop reach WAHA
+        # and target the message being replied to (react/quote).
+        reply = await brain.generate_reply(
+            active_agent, profile, history, incoming,
             is_group=contact.is_group,
             group_name=contact.display_name if contact.is_group else "",
+            session_id=session_id,
+            contact_id=contact_id,
+            chat_id=chat_id,
+            target_message_id=target_message_id,
         )
         if not reply:
             return
@@ -192,9 +250,13 @@ async def dashboard(request: Request):
         contacts = await get_all_contacts(db)
         activity = await get_recent_activity(db, limit=30)
         pending = await _get_pending_with_names(db)
+        active_agent = await hosted_agents.get_active(db)
+        gate_decisions = await models.get_recent_group_decisions(db, limit=15)
     return templates.TemplateResponse(
         "dashboard.html",
-        {"request": request, "contacts": contacts, "activity": activity, "pending": pending},
+        {"request": request, "contacts": contacts, "activity": activity,
+         "pending": pending, "active_agent": active_agent,
+         "gate_decisions": gate_decisions},
     )
 
 
@@ -321,7 +383,8 @@ async def _enroll_background(contact_id: int, phone: str, name: str, is_group: b
                 if not content:
                     continue
                 ts = datetime.utcfromtimestamp(m["timestamp"]).isoformat() if m.get("timestamp") else None
-                await save_message(db, contact_id, direction, content, timestamp=ts)
+                await save_message(db, contact_id, direction, content, timestamp=ts,
+                                   wa_message_id=m.get("id"))
 
             messages = await get_recent_messages(db, contact_id, limit=500)
 
@@ -389,6 +452,94 @@ async def get_momentum(contact_id: int):
         counts = await get_weekly_message_counts(db, contact_id, weeks=4)
     score = conversation_momentum(counts)
     return {"momentum": round(score, 2), "weekly_counts": counts}
+
+
+# ── Hosted agents API ──────────────────────────────────────────────────────────
+
+@app.get("/api/agents")
+async def api_list_agents():
+    """Discover hosted agents in the Foundry project + the active selection."""
+    async with get_db() as db:
+        active = await hosted_agents.get_active(db)
+    return {"active": active, "agents": await hosted_agents.list_agents()}
+
+
+@app.post("/api/agents/select")
+async def api_select_agent(agent_name: str = Form("")):
+    """Set the active reply brain. Empty = local inference."""
+    async with get_db() as db:
+        await hosted_agents.set_active(db, agent_name.strip())
+    return RedirectResponse(url="/", status_code=303)
+
+
+# ── Epic-news digest (tool-calling) ─────────────────────────────────────────────
+
+@app.post("/api/news/post")
+async def api_news_post(phone: str = Form(...)):
+    """Trigger the hosted agent to research hot news + generate an image, then post
+    it to the chosen group. Runs in the background (web search + image gen is slow)."""
+    asyncio.create_task(_post_news(phone))
+    return RedirectResponse(url="/", status_code=303)
+
+
+async def _fetch_nos_headlines(limit: int = 8) -> str:
+    """Pull today's top NOS headlines (title + article URL) as a numbered list.
+    Done locally — the app has internet egress; the hosted container's is restricted."""
+    import xml.etree.ElementTree as ET
+    import httpx
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as c:
+        r = await c.get("https://feeds.nos.nl/nosnieuwsalgemeen")
+        r.raise_for_status()
+        xml = r.text
+    items = ET.fromstring(xml).findall(".//item")
+    lines = []
+    for i, it in enumerate(items[:limit], 1):
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        if title and link:
+            lines.append(f"{i}) {title} — {link}")
+    return "\n".join(lines)
+
+
+async def _post_news(phone: str):
+    async with get_db() as db:
+        contact = await get_contact_by_phone(db, phone)
+        active = await hosted_agents.get_active(db)
+        profile = await get_profile(db, contact.id) if contact else None
+    if not contact:
+        logger.warning("news: no enrolled contact for %s", phone)
+        return
+
+    try:
+        headlines = await _fetch_nos_headlines()
+    except Exception as exc:
+        logger.error("news: NOS fetch failed: %s", exc)
+        return
+    if not headlines:
+        logger.error("news: no NOS headlines")
+        return
+
+    # The hosted agent uses the persona only for VOICE; an empty style is fine.
+    prof = profile or models.ContactProfile(
+        contact_id=contact.id, relationship_type="friendship", writing_style={},
+        topics=[], user_avg_response_delay_min=30.0, notes="", analyzed_at="",
+    )
+    result = await brain.news_digest(active, prof, group_name=contact.display_name, headlines=headlines)
+    summary = (result.get("summary") or "").strip()
+    if result.get("error") or not summary:
+        logger.error("news digest failed: %s", result.get("error") or "empty summary")
+        return
+
+    # Post the whole digest as ONE message (roast + URL together) — a news drop as
+    # several separate pings reads like spam. (Conversational replies still split per line.)
+    chat_id = whatsapp.contact_chat_id(contact.phone_number, contact.is_group)
+    url = (result.get("url") or "").strip()
+    body = summary + (("\n" + url) if url else "")
+    await whatsapp.send_text(chat_id, body)
+    async with get_db() as db:
+        await save_message(db, contact.id, "outgoing",
+                           "[news] " + summary + (("\n" + url) if url else ""), is_ai_generated=True)
+    logger.info("Posted NOS news to %s (url=%s)", contact.display_name, bool(url))
 
 
 # ── Queued reply API ───────────────────────────────────────────────────────────

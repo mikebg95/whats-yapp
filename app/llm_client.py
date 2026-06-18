@@ -4,7 +4,8 @@ Inference runs on a model deployed in a Foundry project (default: gpt-4.1) via
 `FoundryChatClient` direct inference — the app owns the per-contact/group system
 prompt and conversation loop, Foundry just runs the model.
 
-Auth: `az login` locally (AzureCliCredential). No secrets on disk.
+Auth: DefaultAzureCredential — `az login` locally, the injected agent identity
+when this same code runs inside a Foundry hosted-agent container. No secrets on disk.
 
 Exposes the same `chat()` / `chat_json()` interface the old Ollama client did, so
 `reply_engine` and `persona` are unchanged apart from their import.
@@ -13,7 +14,7 @@ import json
 
 from agent_framework import ChatOptions, Message
 from agent_framework.foundry import FoundryChatClient
-from azure.identity.aio import AzureCliCredential
+from azure.identity.aio import DefaultAzureCredential
 
 from config import FOUNDRY_MODEL, FOUNDRY_PROJECT_ENDPOINT
 
@@ -28,7 +29,7 @@ def _get_client() -> FoundryChatClient:
         _client = FoundryChatClient(
             project_endpoint=FOUNDRY_PROJECT_ENDPOINT or None,
             model=FOUNDRY_MODEL,
-            credential=AzureCliCredential(),
+            credential=DefaultAzureCredential(),
         )
     return _client
 
@@ -57,6 +58,30 @@ async def chat(messages: list[dict], **options) -> str:
         options=_options(**options),
     )
     return resp.text
+
+
+async def chat_with_tools(messages: list[dict], tools: list, **options) -> str:
+    """Like `chat`, but hands the model a list of tools and returns the final text.
+
+    `FoundryChatClient.get_response` runs the full function-tool loop itself (its
+    client stack includes the function-invocation layer): the model decides when to
+    call a tool, the framework executes it locally and feeds the result back, and
+    the loop repeats until the model writes its final answer."""
+    opts = _options(**options)
+    opts["tools"] = tools
+    resp = await _get_client().get_response(_to_messages(messages), options=opts)
+    return resp.text
+
+
+async def chat_structured(messages: list[dict], schema, **options):
+    """Send a chat request expecting structured output matching a Pydantic model.
+
+    Returns the parsed model instance (`resp.value`). May raise on off-schema
+    output — callers should handle that (e.g. the group gate fails closed to lurk)."""
+    opts = _options(**options)
+    opts["response_format"] = schema
+    resp = await _get_client().get_response(_to_messages(messages), options=opts)
+    return resp.value
 
 
 async def chat_json(messages: list[dict], **options) -> dict:

@@ -38,6 +38,10 @@ class Message:
     content: str
     timestamp: str
     is_ai_generated: bool
+    # WAHA's own message id (payload.id), captured on inbound so the agent can
+    # react to / quote a specific message. Defaulted last so no positional
+    # construction site breaks.
+    wa_message_id: Optional[str] = None
 
 
 @dataclass
@@ -87,7 +91,8 @@ async def init_db():
                 direction TEXT NOT NULL,
                 content TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
-                is_ai_generated INTEGER NOT NULL DEFAULT 0
+                is_ai_generated INTEGER NOT NULL DEFAULT 0,
+                wa_message_id TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_contact_ts
@@ -103,6 +108,36 @@ async def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_reply_queue_status_time
                 ON reply_queue(status, send_after);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            -- Agent-controlled durable facts per contact (remember/recall tools)
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_id INTEGER NOT NULL REFERENCES contacts(id),
+                fact TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_memories_contact
+                ON memories(contact_id, created_at);
+
+            -- Group reply-gate decisions, for the dashboard "confidence meter"
+            CREATE TABLE IF NOT EXISTS group_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_id INTEGER NOT NULL REFERENCES contacts(id),
+                ts TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                worth INTEGER NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT 'lurk'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_group_decisions_ts
+                ON group_decisions(ts);
         """)
 
         # ── Migrations for pre-existing databases ─────────────────────────────
@@ -115,7 +150,36 @@ async def init_db():
                 "ALTER TABLE contacts ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0"
             )
 
+        async with db.execute("PRAGMA table_info(messages)") as cur:
+            msg_cols = {r["name"] for r in await cur.fetchall()}
+        if "wa_message_id" not in msg_cols:
+            await db.execute("ALTER TABLE messages ADD COLUMN wa_message_id TEXT")
+
+        async with db.execute("PRAGMA table_info(group_decisions)") as cur:
+            gd_cols = {r["name"] for r in await cur.fetchall()}
+        if "action" not in gd_cols:
+            await db.execute(
+                "ALTER TABLE group_decisions ADD COLUMN action TEXT NOT NULL DEFAULT 'lurk'"
+            )
+
         await db.commit()
+
+
+# ── Settings (key/value) ──────────────────────────────────────────────────────
+
+async def get_setting(db: aiosqlite.Connection, key: str, default: str = "") -> str:
+    async with db.execute("SELECT value FROM settings WHERE key=?", (key,)) as cur:
+        row = await cur.fetchone()
+    return row["value"] if row else default
+
+
+async def set_setting(db: aiosqlite.Connection, key: str, value: str):
+    await db.execute(
+        """INSERT INTO settings (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        (key, value),
+    )
+    await db.commit()
 
 
 # ── Contact helpers ──────────────────────────────────────────────────────────
@@ -234,12 +298,13 @@ async def save_message(
     content: str,
     timestamp: Optional[str] = None,
     is_ai_generated: bool = False,
+    wa_message_id: Optional[str] = None,
 ) -> int:
     ts = timestamp or datetime.utcnow().isoformat()
     async with db.execute(
-        """INSERT INTO messages (contact_id, direction, content, timestamp, is_ai_generated)
-           VALUES (?, ?, ?, ?, ?)""",
-        (contact_id, direction, content, ts, int(is_ai_generated)),
+        """INSERT INTO messages (contact_id, direction, content, timestamp, is_ai_generated, wa_message_id)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (contact_id, direction, content, ts, int(is_ai_generated), wa_message_id),
     ) as cur:
         row_id = cur.lastrowid
     await db.commit()
@@ -263,6 +328,7 @@ async def get_recent_messages(
             content=r["content"],
             timestamp=r["timestamp"],
             is_ai_generated=bool(r["is_ai_generated"]),
+            wa_message_id=r["wa_message_id"],
         )
         for r in rows
     ]
@@ -364,6 +430,66 @@ async def get_recent_activity(db: aiosqlite.Connection, limit: int = 50) -> list
            WHERE m.is_ai_generated = 1
            ORDER BY m.timestamp DESC
            LIMIT ?""",
+        (limit,),
+    ) as cur:
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Memory (agent-controlled facts the remember/recall tools read & write) ────
+
+async def add_memory(db: aiosqlite.Connection, contact_id: int, fact: str) -> int:
+    now = datetime.utcnow().isoformat()
+    async with db.execute(
+        "INSERT INTO memories (contact_id, fact, created_at) VALUES (?, ?, ?)",
+        (contact_id, fact, now),
+    ) as cur:
+        row_id = cur.lastrowid
+    await db.commit()
+    return row_id
+
+
+async def get_memories(
+    db: aiosqlite.Connection, contact_id: int, like: Optional[str] = None, limit: int = 20
+) -> list[str]:
+    """Recent facts for a contact, optionally filtered by a LIKE substring."""
+    if like:
+        async with db.execute(
+            """SELECT fact FROM memories WHERE contact_id=? AND fact LIKE ?
+               ORDER BY created_at DESC LIMIT ?""",
+            (contact_id, f"%{like}%", limit),
+        ) as cur:
+            rows = await cur.fetchall()
+    else:
+        async with db.execute(
+            "SELECT fact FROM memories WHERE contact_id=? ORDER BY created_at DESC LIMIT ?",
+            (contact_id, limit),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [r["fact"] for r in rows]
+
+
+# ── Group gate decisions (the dashboard "confidence meter") ───────────────────
+
+async def record_group_decision(
+    db: aiosqlite.Connection, contact_id: int, confidence: float, action: str, reason: str
+):
+    """`action` is one of 'reply' | 'react' | 'lurk'. `worth` is kept as a back-compat flag
+    (1 = the twin engaged in any way)."""
+    now = datetime.utcnow().isoformat()
+    await db.execute(
+        """INSERT INTO group_decisions (contact_id, ts, confidence, worth, reason, action)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (contact_id, now, float(confidence), int(action != "lurk"), reason or "", action),
+    )
+    await db.commit()
+
+
+async def get_recent_group_decisions(db: aiosqlite.Connection, limit: int = 20) -> list[dict]:
+    async with db.execute(
+        """SELECT d.*, c.display_name FROM group_decisions d
+           JOIN contacts c ON c.id = d.contact_id
+           ORDER BY d.ts DESC LIMIT ?""",
         (limit,),
     ) as cur:
         rows = await cur.fetchall()

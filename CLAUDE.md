@@ -6,8 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A WhatsApp "digital twin" agent. It learns the owner's writing style from real chat history,
 then auto-replies to enrolled contacts **and group chats** on their behalf, mimicking their voice
-and human-like reply timing. The owner is referred to internally as "Mike"; the persona/prompt
-engine is written around that framing.
+and human-like reply timing. The owner/persona is **Max** (platform engineer, Amstelveen, road
+cycling; bio + values in `config.USER_BIO`). The writing voice was originally cloned from "Mike",
+who is now a **running roast target** (`reply_engine._MIKE_ROAST`) — always on the grind, unsure
+of himself, panics. The news digest always works in a Mike roast.
 
 ## Running it
 
@@ -94,9 +96,10 @@ open one with the `get_db()` async context manager.
 - **`timing.TEST_MODE = True`** (`app/timing.py`) short-circuits all delay logic and sends replies
   immediately. Set it to `False` to restore realistic human timing. With it on, the edit/cancel
   window for queued replies is only a few seconds.
-- The persona/prompt engine is **specifically tuned to one owner's voice** (Dutch, casual,
-  specific slang in `reply_engine._SLANG_GLOSSARY`, hardcoded counterpart name "Max" in the 1:1
-  prompt). Treat these as the owner's profile, not generic infrastructure.
+- The persona/prompt engine is **specifically tuned to the owner's voice** (Max — Dutch, casual,
+  specific slang in `reply_engine._SLANG_GLOSSARY`). The 1:1 prompt addresses the counterpart
+  generically ("your friend"); Mike is the named roast target, not the owner. Treat these as
+  Max's profile, not generic infrastructure.
 - Phone numbers are normalized by stripping `+`/whitespace (`models._normalize_phone`) so lookups
   match regardless of format.
 - Enrollment (`main.py` `_enroll_background`) and re-analysis run as fire-and-forget
