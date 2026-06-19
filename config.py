@@ -34,7 +34,8 @@ GROUP_REPLY_THRESHOLD = float(os.getenv("GROUP_REPLY_THRESHOLD", "0.8"))
 
 # Per-group overrides of the reply threshold, matched as case-insensitive SUBSTRINGS of the group's
 # display name. Format: "name=0.7,other=0.9". Lets a chatty group chime in more (or less).
-# Default lowers the bar for the darts group ("Darten = Life", "darts", …) to 0.4 via the stem "dart".
+# Default drops the bar for the darts group ("Darten = Life", "darts", …) to 0.0 via the stem "dart",
+# and the Croton group ("The Croton1 ☀🍻 :)") to 0.3 via the stem "croton1".
 def _parse_group_thresholds(raw: str) -> dict:
     out = {}
     for part in (raw or "").split(","):
@@ -47,7 +48,7 @@ def _parse_group_thresholds(raw: str) -> dict:
     return out
 
 
-GROUP_REPLY_THRESHOLDS = _parse_group_thresholds(os.getenv("GROUP_REPLY_THRESHOLDS", "dart=0.4"))
+GROUP_REPLY_THRESHOLDS = _parse_group_thresholds(os.getenv("GROUP_REPLY_THRESHOLDS", "dart=0.0,croton1=0.3"))
 
 # Where this process runs. "local" (the app on your machine) can use tools that
 # touch WAHA + SQLite; "hosted" (the Foundry agent container) can't reach them, so
